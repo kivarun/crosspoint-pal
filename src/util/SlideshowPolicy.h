@@ -60,6 +60,14 @@ inline constexpr ContinueOutcome sleepSlideshowOutcome(const bool batteryAllowed
   return batteryAllowed && hasNext && frameOk ? ContinueOutcome::Continue : ContinueOutcome::EndStaticSleep;
 }
 
+// Bounded frame-skip budget of one timer-driven continuation (pure,
+// host-tested): the candidate scan admits unrenderable frames (extension-only
+// filter), so a wake may advance past at most MAX_FRAME_ATTEMPTS failing
+// candidates. A few damaged files no longer end the sequence, while a run of
+// broken frames beyond the budget — or a directory whose every frame fails —
+// still terminates through the static-sleep path and can never wake-loop.
+inline constexpr int MAX_FRAME_ATTEMPTS = 3;
+
 // Which DISPLAY settings row is being judged (pure, host-tested). The
 // Slideshow sleep screen renders its frames through imageonly::renderImageFile()
 // and never consults the sleep-cover presentation settings, so those two rows

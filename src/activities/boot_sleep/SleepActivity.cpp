@@ -34,6 +34,7 @@
 #include "images/MoonIcon.h"
 #include "util/ImageOnlyRenderer.h"
 #include "util/SlideshowCapability.h"
+#include "util/SlideshowFrameRun.h"
 #include "util/SlideshowState.h"
 
 namespace {
@@ -1163,7 +1164,7 @@ void SleepActivity::renderSlideshowSleepScreen() const {
   buildToneLut(sleepTone);
   if (!imageonly::renderImageFile(renderer, first, sleepTone) || !slideshow::arm(first, slideshow::Mode::Sleep)) {
     // Undecodable frame or rejected arm: fail closed, no timer.
-    LOG_ERR("SLP", "Slideshow frame failed; ordinary sleep");
+    LOG_ERR("SLP", "Slideshow frame failed; ordinary sleep: %s", first.c_str());
     slideshow::clearRetainedState();
     return renderDefaultSleepScreen();
   }
@@ -1180,28 +1181,26 @@ void SleepActivity::continueSlideshow() {
   // the APP_STATE/settings stores — per-frame sleeps perform no SD writes.
 
   // Battery cutoff first: the slideshow must not wake-loop a low battery.
-  const bool batteryOk = slideshow::allowedByBattery(powerManager.getBatteryPercentage(), gpio.isUsbConnected());
-  const slideshow::Order order = slideshow::orderClamped(SETTINGS.slideshowOrder);
-  slideshow::RandomCycleState cycleOut;
-  const std::string next = batteryOk ? imageonly::nextImageAfter(slideshow::getRetainedPath(), order,
-                                                                 slideshow::getRetainedCycle(), esp_random(), cycleOut)
-                                     : std::string();
-
-  // Decode and re-arm only when a next frame exists; either failing (or an
-  // empty/missing source, or the battery cutoff) is one canonical termination.
-  bool frameOk = false;
-  if (!next.empty()) {
-    sleepTone = toneLutFromProfile(SETTINGS.sleepRenderProfile);
-    buildToneLut(sleepTone);
-    frameOk = imageonly::renderImageFile(renderer, next, sleepTone) && slideshow::arm(next, slideshow::Mode::Sleep);
+  if (!slideshow::allowedByBattery(powerManager.getBatteryPercentage(), gpio.isUsbConnected())) {
+    return endSlideshowToStaticSleep("battery cutoff");
   }
 
-  if (slideshow::sleepSlideshowOutcome(batteryOk, !next.empty(), frameOk) != slideshow::ContinueOutcome::Continue) {
-    return endSlideshowToStaticSleep(batteryOk ? (next.empty() ? "no next image" : "frame failed") : "battery cutoff");
+  // The bounded candidate walk (host-tested via slideshow::runRetainedFrames)
+  // renders and re-arms at most MAX_FRAME_ATTEMPTS failing candidates: one bad
+  // frame no longer ends the sequence, while a failing run beyond the budget —
+  // or a directory whose every frame fails — still lands in one of the two
+  // canonical exits below (no next timer, no wake-loop).
+  sleepTone = toneLutFromProfile(SETTINGS.sleepRenderProfile);
+  buildToneLut(sleepTone);
+  switch (slideshow::runRetainedFrames(renderer, sleepTone, slideshow::orderClamped(SETTINGS.slideshowOrder))) {
+    case slideshow::FrameRunOutcome::FrameShown:
+      slideshow::requestSleep(slideshow::SleepRequest::Continue);
+      return;
+    case slideshow::FrameRunOutcome::NoNext:
+      return endSlideshowToStaticSleep("no next image");
+    case slideshow::FrameRunOutcome::Exhausted:
+      return endSlideshowToStaticSleep("frame failed");
   }
-  // RTC-only cycle metadata update (no SD write); re-arming above preserves it.
-  slideshow::setRetainedCycle(cycleOut);
-  slideshow::requestSleep(slideshow::SleepRequest::Continue);
 }
 
 void SleepActivity::endSlideshowToStaticSleep(const char* reason) {
@@ -1209,7 +1208,9 @@ void SleepActivity::endSlideshowToStaticSleep(const char* reason) {
   // the retained state (no next timer), repaint the ordinary static sleep
   // screen once and hand the main loop a power-button-only sleep. No
   // wake-loop, no Home UI in the middle of the night.
-  LOG_DBG("SLP", "Sleep slideshow ended: %s", reason);
+  // ERR level, not DBG: this verdict is the post-wake diagnostic anchor in
+  // the RTC log ring (LOG_DBG is compiled out in production builds).
+  LOG_ERR("SLP", "Sleep slideshow ended: %s", reason);
   slideshow::clearRetainedState();
   display.setInverted(false);
   renderer.setOrientation(GfxRenderer::Orientation::Portrait);

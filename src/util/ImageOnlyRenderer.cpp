@@ -193,7 +193,10 @@ bool renderImageFile(GfxRenderer& renderer, const std::string& path, const ToneL
     // FAST_REFRESH). The converter has no tone hook, so the supplied LUT does
     // not apply here.
     renderer.clearScreen();
-    if (!renderPngToFramebuffer(renderer, path)) return false;
+    if (!renderPngToFramebuffer(renderer, path)) {
+      LOG_ERR("IMG", "Sleep frame decode failed (PNG): %s", path.c_str());
+      return false;
+    }
     renderer.displayBuffer(HalDisplay::HALF_REFRESH);
     return true;
   }
@@ -202,11 +205,18 @@ bool renderImageFile(GfxRenderer& renderer, const std::string& path, const ToneL
     // JPEG: the same sleep-image presentation through the JPEG gray pipeline
     // (upstream PR #3918). The converter has no tone hook, so the supplied
     // LUT does not apply here either.
-    return renderJpegSleepFrame(renderer, path);
+    if (!renderJpegSleepFrame(renderer, path)) {
+      LOG_ERR("IMG", "Sleep frame render failed (JPEG): %s", path.c_str());
+      return false;
+    }
+    return true;
   }
 
   HalFile file;
-  if (!Storage.openFileForRead("IMG", path, file)) return false;
+  if (!Storage.openFileForRead("IMG", path, file)) {
+    LOG_ERR("IMG", "Sleep frame open failed: %s", path.c_str());
+    return false;
+  }
 
   // Always attach the tone: quantizer selection is active even when the LUT
   // itself is at identity (enabled=false). The gray-capable gate follows the
@@ -217,7 +227,11 @@ bool renderImageFile(GfxRenderer& renderer, const std::string& path, const ToneL
                     display.getController() == HalDisplay::Controller::SSD1677,
                 &tone);
 
-  if (bitmap.parseHeaders() != BmpReaderError::Ok) return false;
+  const auto parse = bitmap.parseHeaders();
+  if (parse != BmpReaderError::Ok) {
+    LOG_ERR("IMG", "Sleep frame parse failed: %s: %s", path.c_str(), Bitmap::errorToString(parse));
+    return false;
+  }
 
   const auto pageWidth = renderer.getScreenWidth();
   const auto pageHeight = renderer.getScreenHeight();
@@ -228,8 +242,12 @@ bool renderImageFile(GfxRenderer& renderer, const std::string& path, const ToneL
   // no chrome, no BW framebuffer rebuild), with the grayscale base always
   // Absolute — the scrub/base transition clears the physically retained
   // e-ink frame each timer wake, where Direct would layer onto it.
-  return drawSleepBitmap(renderer, bitmap, bitmap.hasGreyscale(), slideshowGrayMode, x, y,
-                         /*cropX=*/0.0f, /*cropY=*/0.0f, /*preserveBackground=*/false, /*invertAfterDraw=*/false);
+  if (!drawSleepBitmap(renderer, bitmap, bitmap.hasGreyscale(), slideshowGrayMode, x, y,
+                       /*cropX=*/0.0f, /*cropY=*/0.0f, /*preserveBackground=*/false, /*invertAfterDraw=*/false)) {
+    LOG_ERR("IMG", "Sleep frame draw failed: %s", path.c_str());
+    return false;
+  }
+  return true;
 }
 
 std::vector<std::string> listImageFiles(const std::string& dirPath) {

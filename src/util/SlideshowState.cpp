@@ -19,7 +19,7 @@ bool arm(const std::string& path, const Mode mode) {
   // retained state (contract: false => no valid state remains).
   clearRetainedState();
   if (!armInputValid(path)) {
-    LOG_ERR("SLD", "Slideshow arm rejected (empty/relative/too long)");
+    LOG_ERR("SLD", "Slideshow arm rejected (empty/relative/too long): %s", path.c_str());
     return false;
   }
   // Magic written last: the state is only valid once fully written.
