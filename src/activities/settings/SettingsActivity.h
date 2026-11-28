@@ -1,6 +1,7 @@
 #pragma once
 #include <I18n.h>
 
+#include <algorithm>
 #include <functional>
 #include <span>
 #include <string>
@@ -104,12 +105,12 @@ struct SettingInfo {
   }
 
   // The advertised index of a persisted value, -1 when it is not advertised.
+  // An empty table has no positions, so the persisted value is returned as-is.
   int advertisedIndexFor(const uint8_t persistedValue) const {
     if (enumValueIds.empty()) return persistedValue;
-    for (size_t i = 0; i < enumValueIds.size(); ++i) {
-      if (enumValueIds[i] == persistedValue) return static_cast<int>(i);
-    }
-    return -1;
+    const auto it = std::find_if(enumValueIds.begin(), enumValueIds.end(),
+                                 [persistedValue](const uint8_t id) { return id == persistedValue; });
+    return it == enumValueIds.end() ? -1 : static_cast<int>(it - enumValueIds.begin());
   }
 
   static SettingInfo Toggle(StrId nameId, uint8_t CrossPointSettings::* ptr, const char* key = nullptr,

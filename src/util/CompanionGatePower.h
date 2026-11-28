@@ -209,8 +209,8 @@ class Guard {
   ~Guard() = default;
   Guard(const Guard&) = delete;
   Guard& operator=(const Guard&) = delete;
-  bool configured() const { return false; }
-  void finish(uint8_t) {}
+  static bool configured() { return false; }
+  static void finish(uint8_t) {}
 };
 
 inline void handleCommand(const char*) {}
