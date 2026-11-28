@@ -383,6 +383,33 @@ TEST_F(SlideshowFrames, SixBrokenFramesTerminateWithinBound) {
   EXPECT_EQ(result.failReason, "frame failed");
 }
 
+// B: a failed grayscale base transfer must REPORT failure and leave the
+// renderer resting in BW (failure must not read as a shown frame).
+TEST_F(SlideshowFrames, FailedGrayBaseReportsFailureAndRestoresBw) {
+  writeFile(dir_ / "a_gray.bmp", makeBmp(64, 64));  // 24bpp -> hasGreyscale == true
+  gRenderer.setGraySupported(true);                 // nativeGray branch with the Absolute base
+  const ToneLut tone;
+  gRenderer.displayBaseOk_ = false;
+  EXPECT_FALSE(imageonly::renderImageFile(gRenderer, pathOf("a_gray.bmp"), tone));
+  EXPECT_EQ(gRenderer.modes_.back(), GfxRenderer::BW);
+  gRenderer.displayBaseOk_ = true;
+  gRenderer.setGraySupported(false);
+}
+
+// B: an incomplete grayscale plane pass must REPORT failure too — the panel
+// may already show a partial image, so the caller has to treat it as failed;
+// the renderer still ends resting in BW.
+TEST_F(SlideshowFrames, IncompleteGrayPlanesReportFailureAndRestoreBw) {
+  writeFile(dir_ / "a_gray.bmp", makeBmp(64, 64));
+  gRenderer.setGraySupported(true);
+  const ToneLut tone;
+  gRenderer.failOnDrawIndex_ = 1;  // the MSB plane's drawBitmap fails
+  EXPECT_FALSE(imageonly::renderImageFile(gRenderer, pathOf("a_gray.bmp"), tone));
+  EXPECT_EQ(gRenderer.modes_.back(), GfxRenderer::BW);
+  gRenderer.failOnDrawIndex_ = -1;
+  gRenderer.setGraySupported(false);
+}
+
 // arm() rejection is a bounded failed frame too: the pure predicate refuses
 // over-long paths, and a rejected arm leaves no valid retained state.
 TEST_F(SlideshowFrames, ArmRejectionLeavesNoRetainedState) {

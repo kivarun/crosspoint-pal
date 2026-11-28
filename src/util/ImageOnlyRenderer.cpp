@@ -149,7 +149,15 @@ bool drawSleepBitmap(GfxRenderer& renderer, const Bitmap& bitmap, const bool has
   const bool nativeGray = hasGreyscale && renderer.grayscaleCapabilities(grayscaleMode).supported();
   if (nativeGray) {
     cleanBeforeAbsoluteGray(renderer);
-    if (!renderer.displayGrayscaleBase(grayscaleMode)) return true;
+    if (!renderer.displayGrayscaleBase(grayscaleMode)) {
+      // The base transfer failed and the frame cannot be presented. The
+      // caller (slideshow skip / static repaint) owns the follow-up; the
+      // renderer must not stay mid-pass, so restore BW — setRenderMode(BW)
+      // cancels an unfinished absolute pass if the display kept one.
+      renderer.setRenderMode(GfxRenderer::BW);
+      LOG_ERR("IMG", "Grayscale base transfer failed; frame not presented");
+      return false;
+    }
   } else if (hasGreyscale) {
     // OEM grayscale pipeline base. Must stay HALF: the gray nudge LUT is
     // calibrated against the pixel state the single-pass HALF waveform leaves
@@ -182,8 +190,13 @@ bool drawSleepBitmap(GfxRenderer& renderer, const Bitmap& bitmap, const bool has
     renderer.displayGrayBuffer();
   else
     LOG_ERR("IMG", "Incomplete grayscale image; keeping the current display");
+  // BW is the resting render mode of the sleep pipeline: restored on BOTH the
+  // failure (setRenderMode(BW) cancels an unfinished absolute pass) and the
+  // success path, and REPORTED — a partial transfer is a failed frame, not a
+  // success (the panel may already show a partially updated image, so the
+  // caller must not treat the frame as done).
   renderer.setRenderMode(GfxRenderer::BW);
-  return true;
+  return ready;
 }
 
 bool renderImageFile(GfxRenderer& renderer, const std::string& path, const ToneLut& tone) {
