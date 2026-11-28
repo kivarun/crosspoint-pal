@@ -356,6 +356,131 @@ TEST_F(SlideshowFrames, TwoConsecutiveCorruptFramesStayContinuable) {
   EXPECT_EQ(result.failedAttempts, 2);
 }
 
+// --- Random order over slideshow::runRetainedFrames -------------------------
+// The stub esp_random() is deterministic (42), so the production LCG walk is
+// fully predictable: the modulus for a 3- (and 4-) image directory is 4, the
+// fresh-cycle increment from 42 is 1, and the walk steps (5*x + inc) mod 4 —
+// (x + 1) mod 4 — skipping the on-screen frame and out-of-range states.
+
+// A corrupt frame in the random cycle is skipped and the retained path/cycle
+// match the candidates actually walked: the failed pick consumes one LCG
+// position, and the successful re-arm persists its step's cycle state.
+TEST_F(SlideshowFrames, RandomOrderSkipsCorruptFrameAndTracksWalkedState) {
+  writeFile(dir_ / "a_good.bmp", makeBmp(64, 64));
+  writeFile(dir_ / "b_broken.bmp", {'B', 'M', 0, 0, 0, 11});
+  writeFile(dir_ / "c_good.bmp", makeBmp(64, 64));
+
+  // A fresh cycle over the 3-image directory (the production reset itself).
+  slideshow::arm(pathOf("a_good.bmp"), slideshow::Mode::Sleep);
+  slideshow::setRetainedCycle(slideshow::randomCycleReset(42, 3));
+
+  const ToneLut tone;
+  const auto outcome = slideshow::runRetainedFrames(gRenderer, tone, slideshow::Order::Random);
+  ASSERT_EQ(outcome, slideshow::FrameRunOutcome::FrameShown);
+  // Walk: a_good(0) -> LCG step 1 = b_broken (fails, one LCG position used)
+  // -> step 2 = c_good (renders and re-arms).
+  EXPECT_EQ(slideshow::getRetainedPath(), pathOf("c_good.bmp"));
+  const auto cycle = slideshow::getRetainedCycle();
+  EXPECT_EQ(cycle.total, 3);
+  EXPECT_EQ(cycle.remaining, 0);  // the walk consumed the last pick
+  EXPECT_EQ(cycle.increment, 1);
+  // The component must not touch the caller's sleep handoff: SleepActivity
+  // owns SleepRequest::Continue.
+  EXPECT_EQ(slideshow::takeSleepRequest(), slideshow::SleepRequest::None);
+}
+
+// Random order keeps the cycle state between two consecutive calls: the first
+// call consumes its cycle to the last pick, the second starts a FRESH cycle
+// (fresh increment state, reset remaining) instead of riding the exhausted
+// one, and both calls' retained paths match the walked candidates.
+TEST_F(SlideshowFrames, RandomOrderPersistsCycleStateAcrossCalls) {
+  writeFile(dir_ / "a_good.bmp", makeBmp(64, 64));
+  writeFile(dir_ / "b_broken.bmp", {'B', 'M', 0, 0, 0, 11});
+  writeFile(dir_ / "c_good.bmp", makeBmp(64, 64));
+  slideshow::arm(pathOf("a_good.bmp"), slideshow::Mode::Sleep);
+  slideshow::setRetainedCycle(slideshow::randomCycleReset(42, 3));
+
+  const ToneLut tone;
+  ASSERT_EQ(slideshow::runRetainedFrames(gRenderer, tone, slideshow::Order::Random),
+            slideshow::FrameRunOutcome::FrameShown);
+  EXPECT_EQ(slideshow::getRetainedPath(), pathOf("c_good.bmp"));
+
+  // Second call: the retained cycle is exhausted (remaining == 0), the walk
+  // therefore resets from c_good(2): LCG 2->3(out of range)->0 = a_good.
+  const auto outcome2 = slideshow::runRetainedFrames(gRenderer, tone, slideshow::Order::Random);
+  EXPECT_EQ(outcome2, slideshow::FrameRunOutcome::FrameShown);
+  EXPECT_EQ(slideshow::getRetainedPath(), pathOf("a_good.bmp"));
+  const auto cycle2 = slideshow::getRetainedCycle();
+  EXPECT_EQ(cycle2.total, 3);
+  EXPECT_EQ(cycle2.remaining, 1);  // one pick left in the FRESH cycle
+  EXPECT_EQ(cycle2.increment, 1);
+  EXPECT_EQ(slideshow::takeSleepRequest(), slideshow::SleepRequest::None);
+}
+
+// Random order across a run of broken frames exhausts the bounded budget:
+// Exhausted with exactly MAX_FRAME_ATTEMPTS failed candidates, retained state
+// left invalid (no next timer), the sleep handoff untouched by the component,
+// and — after the canonical terminal decision — no re-arm, so the caller's
+// next wake routes to Start/StaticSleep, never a re-show.
+TEST_F(SlideshowFrames, RandomOrderExhaustsBudgetOnBrokenRun) {
+  for (const auto& name : {"b_broken1.bmp", "c_broken2.bmp", "d_broken3.bmp"}) {
+    writeFile(dir_ / name, {'B', 'M', 0, 0, 0, 11});
+  }
+  writeFile(dir_ / "a_good.bmp", makeBmp(64, 64));
+  slideshow::arm(pathOf("a_good.bmp"), slideshow::Mode::Sleep);
+  slideshow::setRetainedCycle(slideshow::randomCycleReset(42, 4));
+
+  int failedAttempts = -1;
+  const ToneLut tone;
+  const auto outcome = slideshow::runRetainedFrames(gRenderer, tone, slideshow::Order::Random, &failedAttempts);
+  EXPECT_EQ(outcome, slideshow::FrameRunOutcome::Exhausted);
+  EXPECT_EQ(failedAttempts, slideshow::MAX_FRAME_ATTEMPTS);
+  // The walk went a_good(0)->1->2->3 (b/c/d, all broken): the good frame was
+  // reachable only from position 3, beyond the budget. Failed candidates are
+  // never re-armed (frameOk short-circuits before arm()), so the retained
+  // state still holds the LAST SHOWN frame — advancing it is not the
+  // component's business; the canonical terminal clear is the caller's.
+  EXPECT_EQ(slideshow::getRetainedPath(), pathOf("a_good.bmp"));
+  EXPECT_TRUE(slideshow::hasValidRetainedState());
+  EXPECT_EQ(slideshow::takeSleepRequest(), slideshow::SleepRequest::None);
+
+  // The caller's canonical terminal decision (endSlideshowToStaticSleep):
+  // clear the retained state, no next timer. After it, a walk cannot re-show
+  // anything and the component still leaves the sleep handoff untouched.
+  slideshow::clearRetainedState();
+  const auto outcomeAfter = slideshow::runRetainedFrames(gRenderer, tone, slideshow::Order::Random, &failedAttempts);
+  EXPECT_EQ(outcomeAfter, slideshow::FrameRunOutcome::NoNext);
+  EXPECT_FALSE(slideshow::hasValidRetainedState());
+  EXPECT_EQ(slideshow::takeSleepRequest(), slideshow::SleepRequest::None);
+}
+
+// Same-bound guarantee for a random cycle over a directory where EVERY frame
+// is broken: the single-image cycle repeats the one candidate, the budget
+// bounds the attempts, and the exit is Exhausted with nothing re-armed.
+TEST_F(SlideshowFrames, RandomOrderAllBrokenSingleCandidateEndsWithinBudget) {
+  writeFile(dir_ / "only_broken.bmp", {'B', 'M', 0, 0, 0, 11});
+  slideshow::arm(pathOf("only_broken.bmp"), slideshow::Mode::Sleep);
+  slideshow::setRetainedCycle(slideshow::randomCycleReset(42, 1));
+
+  int failedAttempts = -1;
+  const ToneLut tone;
+  const auto outcome = slideshow::runRetainedFrames(gRenderer, tone, slideshow::Order::Random, &failedAttempts);
+  EXPECT_EQ(outcome, slideshow::FrameRunOutcome::Exhausted);
+  EXPECT_EQ(failedAttempts, slideshow::MAX_FRAME_ATTEMPTS);
+  // The single candidate is repeated internally but never re-armed: the
+  // retained state stays on the armed (unshown) path, the sleep handoff is
+  // untouched — the component cannot wake-loop by itself.
+  EXPECT_EQ(slideshow::getRetainedPath(), pathOf("only_broken.bmp"));
+  EXPECT_TRUE(slideshow::hasValidRetainedState());
+  EXPECT_EQ(slideshow::takeSleepRequest(), slideshow::SleepRequest::None);
+
+  // After the caller's canonical terminal clear, nothing can be re-shown.
+  slideshow::clearRetainedState();
+  const auto outcomeAfter = slideshow::runRetainedFrames(gRenderer, tone, slideshow::Order::Random, &failedAttempts);
+  EXPECT_EQ(outcomeAfter, slideshow::FrameRunOutcome::NoNext);
+  EXPECT_EQ(slideshow::takeSleepRequest(), slideshow::SleepRequest::None);
+}
+
 // No wake-loop: with more consecutive broken frames than the bound allows,
 // the sequence terminates after exactly MAX_FRAME_ATTEMPTS failed decodes —
 // even though good frames exist further in the list. The next session's
