@@ -27,6 +27,21 @@ inline constexpr uint8_t SLEEP_SCREEN_QUICK_RESUME_VALUE = 6;
 // QUICK_RESUME_SLEEP_SCREEN: 0 = never, 1 = after timeout.
 inline constexpr uint8_t QUICK_RESUME_AFTER_TIMEOUT_VALUE = 1;
 
+// Polarity of the static default sleep screen during a slideshow session
+// (pure, host-tested): under SLEEP_SCREEN = SLIDESHOW, the standard logo
+// screen can appear ONLY as the fallback of a slideshow that had no usable
+// source, could not render/re-arm its frame or just ended — the user did not
+// choose that screen's look, so it paints in NORMAL polarity (white
+// background, normal logo) instead of the enforced inversion of the DARK
+// preset. The static presets keep their own polarity: LIGHT stays normal and
+// DARK (and the rest of the modes that route to the default screen) stay
+// inverted.
+inline constexpr bool fallbackDefaultSleepScreenNormalPolarity(const uint8_t sleepScreen,
+                                                               const uint8_t lightScreenValue,
+                                                               const uint8_t slideshowScreenValue) {
+  return sleepScreen == lightScreenValue || sleepScreen == slideshowScreenValue;
+}
+
 // Timeout quick-resume precedence (pure, host-tested): the explicit
 // QUICK_RESUME sleep screen always renders Quick Resume; the
 // QUICK_RESUME_AFTER_TIMEOUT option upgrades the auto-sleep timeout to Quick

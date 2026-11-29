@@ -855,8 +855,16 @@ void SleepActivity::renderDefaultSleepScreen() const {
   renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2 + 70, "CrossPoint Pal", true, EpdFontFamily::BOLD);
   renderer.drawCenteredText(SMALL_FONT_ID, pageHeight / 2 + 95, tr(STR_SLEEPING));
 
-  // Make sleep screen dark unless light is selected in settings
-  if (SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::LIGHT) {
+  // "Make sleep screen dark unless light is selected" — with one refinement:
+  // under SLEEP_SCREEN = SLIDESHOW, this screen renders only as a FALLBACK
+  // (no usable source, frame failed, budget exhausted, battery cutoff or the
+  // slideshow just ended). The user did not choose its look, so it paints
+  // normal (white background, normal logo) instead of the DARK preset's
+  // enforced inversion; static presets keep their own polarity. Pure policy,
+  // host-tested.
+  if (!slideshow::fallbackDefaultSleepScreenNormalPolarity(SETTINGS.sleepScreen,
+                                                           CrossPointSettings::SLEEP_SCREEN_MODE::LIGHT,
+                                                           CrossPointSettings::SLEEP_SCREEN_MODE::SLIDESHOW)) {
     renderer.invertScreen();
   }
 

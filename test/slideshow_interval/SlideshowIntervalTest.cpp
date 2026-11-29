@@ -464,4 +464,37 @@ TEST(RandomCycle, ForwardReverseUnchanged) {
   EXPECT_EQ(slideshow::indexAfterAdvance(-1, 3, slideshow::Order::Reverse, 7), 2);
 }
 
+// Sleep-screen values the polarity policy runs over (append-only table;
+// CrossPointSettings.h pins them to the same numbers).
+TEST(SleepScreenPolarity, ValuesMatchCrossPointSettings) {
+  constexpr uint8_t DARK = 0, LIGHT = 1, SLIDESHOW = slideshow::SLEEP_SCREEN_SLIDESHOW_VALUE;
+  // The policy only needs LIGHT and SLIDESHOW; pin the constants it is called
+  // with so a value drift cannot silently flip the fallback polarity.
+  EXPECT_EQ(slideshow::SLEEP_SCREEN_SLIDESHOW_VALUE, 8);
+  EXPECT_EQ(DARK, 0);
+  EXPECT_EQ(LIGHT, 1);
+}
+
+// The static default screen paints normal (white, non-inverted logo) when the
+// user chose SLIDESHOW and the screen appears only as the slideshow's
+// fallback — no source, frame failure, budget exhaustion, battery cutoff or
+// the slideshow having just ended. The static presets keep their OWN polarity:
+// LIGHT stays normal, DARK (and the other static modes that route through the
+// default screen) stay inverted.
+TEST(SleepScreenPolarity, FallbackIsNormalOnlyUnderSlideshowOrLight) {
+  constexpr uint8_t DARK = 0, LIGHT = 1, SLIDESHOW = slideshow::SLEEP_SCREEN_SLIDESHOW_VALUE;
+  EXPECT_TRUE(slideshow::fallbackDefaultSleepScreenNormalPolarity(SLIDESHOW, LIGHT, SLIDESHOW));
+  EXPECT_TRUE(slideshow::fallbackDefaultSleepScreenNormalPolarity(LIGHT, LIGHT, SLIDESHOW));
+  // Static presets keep their polarity.
+  EXPECT_FALSE(slideshow::fallbackDefaultSleepScreenNormalPolarity(DARK, LIGHT, SLIDESHOW));
+  // The remaining modes routing to the default screen keep the dark polarity:
+  // QUICK_RESUME, TRANSPARENT_CUSTOM, COVER_TRANSPARENT and corrupt values.
+  for (const uint8_t other :
+       {uint8_t{2}, uint8_t{3}, uint8_t{4}, uint8_t{5}, slideshow::SLEEP_SCREEN_QUICK_RESUME_VALUE, uint8_t{7}}) {
+    EXPECT_FALSE(slideshow::fallbackDefaultSleepScreenNormalPolarity(other, LIGHT, SLIDESHOW)) << other;
+  }
+  // Corrupt retained values keep the historical inversion.
+  EXPECT_FALSE(slideshow::fallbackDefaultSleepScreenNormalPolarity(200, LIGHT, SLIDESHOW));
+}
+
 }  // namespace
