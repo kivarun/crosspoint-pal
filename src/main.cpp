@@ -1269,11 +1269,9 @@ void loop() {
       if (cmd == "SLIDESHOWLOG") {
         // Durable sleep-slideshow failure diagnostic: the RTC record of the
         // last terminal exit (survives every ordinary wake, never cleared by
-        // clearPanic()) and the presence of the SD report file.
-        const std::string report = slideshow::failure::readTerminalReport();
-        logSerial.printf("SLIDESHOWLOG %s\n", report.empty() ? "no terminal event recorded" : report.c_str());
-        logSerial.printf("SLIDESHOWLOG sd-log=%s\n",
-                         Storage.exists(slideshow::SLIDESHOW_FAILURE_LOG_PATH) ? "present" : "absent");
+        // clearPanic()) plus the SD report state matched by its event id —
+        // current, stale, absent or unreadable.
+        logSerial.print(slideshow::failure::diagnosticReport().c_str());
       }
       if (cmd == "SCREENSHOT") {
         const uint32_t bufferSize = display.getBufferSize();

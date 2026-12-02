@@ -10,6 +10,8 @@ void formatFailureReport(const SlideshowAttempt& attempt, const char* fwVersion,
   out.clear();
   out.reserve(768);
   out += "CrossPoint slideshow failure report\n";
+  snprintf(line, sizeof(line), "event: %lu\n", static_cast<unsigned long>(attempt.eventSeq));
+  out += line;
   snprintf(line, sizeof(line), "version: %s\n", fwVersion);
   out += line;
   snprintf(line, sizeof(line), "reason: %s\n", failReasonName(attempt.reason));

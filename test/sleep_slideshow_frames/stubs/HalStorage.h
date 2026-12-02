@@ -70,6 +70,11 @@ class HalStorage {
   // absolute paths pass through unchanged. When failWrites is set, every
   // write fails (SD-failure injection).
   bool writeFile(const char* path, const char* content);
+  bool exists(const char* path);
+  // Device semantics mirrored: missing / directory / empty / above-cap /
+  // short-read files fail (false), so an unreadable report is never treated
+  // as verified.
+  bool readFileToString(const char* /*module*/, const std::string& path, size_t cap, std::string& out);
   static HalStorage& getInstance() { return instance; }
 
   static std::filesystem::path sandboxRoot;
