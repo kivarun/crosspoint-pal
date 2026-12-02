@@ -199,7 +199,13 @@ bool drawSleepBitmap(GfxRenderer& renderer, const Bitmap& bitmap, const bool has
   return ready;
 }
 
-bool renderImageFile(GfxRenderer& renderer, const std::string& path, const ToneLut& tone) {
+bool renderImageFile(GfxRenderer& renderer, const std::string& path, const ToneLut& tone,
+                     slideshow::FailStage* stageOut) {
+  const auto reportStage = [stageOut](const slideshow::FailStage stage) {
+    if (stageOut) *stageOut = stage;
+  };
+  reportStage(slideshow::FailStage::Unknown);
+
   if (FsHelpers::hasPngExtension(path)) {
     // PNG: clear + centered decode + the sleep/slideshow clean refresh (the
     // single-pass HALF_REFRESH sleep contract, not the interactive viewer's
@@ -208,6 +214,7 @@ bool renderImageFile(GfxRenderer& renderer, const std::string& path, const ToneL
     renderer.clearScreen();
     if (!renderPngToFramebuffer(renderer, path)) {
       LOG_ERR("IMG", "Sleep frame decode failed (PNG): %s", path.c_str());
+      reportStage(slideshow::FailStage::Decode);
       return false;
     }
     renderer.displayBuffer(HalDisplay::HALF_REFRESH);
@@ -220,6 +227,7 @@ bool renderImageFile(GfxRenderer& renderer, const std::string& path, const ToneL
     // LUT does not apply here either.
     if (!renderJpegSleepFrame(renderer, path)) {
       LOG_ERR("IMG", "Sleep frame render failed (JPEG): %s", path.c_str());
+      reportStage(slideshow::FailStage::Decode);
       return false;
     }
     return true;
@@ -228,6 +236,7 @@ bool renderImageFile(GfxRenderer& renderer, const std::string& path, const ToneL
   HalFile file;
   if (!Storage.openFileForRead("IMG", path, file)) {
     LOG_ERR("IMG", "Sleep frame open failed: %s", path.c_str());
+    reportStage(slideshow::FailStage::Open);
     return false;
   }
 
@@ -243,6 +252,7 @@ bool renderImageFile(GfxRenderer& renderer, const std::string& path, const ToneL
   const auto parse = bitmap.parseHeaders();
   if (parse != BmpReaderError::Ok) {
     LOG_ERR("IMG", "Sleep frame parse failed: %s: %s", path.c_str(), Bitmap::errorToString(parse));
+    reportStage(slideshow::FailStage::Parse);
     return false;
   }
 
@@ -258,6 +268,7 @@ bool renderImageFile(GfxRenderer& renderer, const std::string& path, const ToneL
   if (!drawSleepBitmap(renderer, bitmap, bitmap.hasGreyscale(), slideshowGrayMode, x, y,
                        /*cropX=*/0.0f, /*cropY=*/0.0f, /*preserveBackground=*/false, /*invertAfterDraw=*/false)) {
     LOG_ERR("IMG", "Sleep frame draw failed: %s", path.c_str());
+    reportStage(slideshow::FailStage::Draw);
     return false;
   }
   return true;

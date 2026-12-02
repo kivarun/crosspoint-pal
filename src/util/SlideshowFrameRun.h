@@ -12,8 +12,11 @@ struct ToneLut;
 // admits unrenderable frames (extension-only filter), so each wake advances
 // past at most slideshow::MAX_FRAME_ATTEMPTS failing candidates; the caller
 // gates on battery and owns the terminal handling (static sleep repaint, no
-// next timer). Reads the retained path and randomized-cycle metadata through
-// slideshow:: and persists both only on a successful re-arm.
+// next timer) plus the terminal failure report. Every failed candidate (its
+// path and failure stage) is recorded into the failure diagnostics collector
+// (slideshow::failure) for that report. Reads the retained path and
+// randomized-cycle metadata through slideshow:: and persists both only on a
+// successful re-arm.
 namespace slideshow {
 
 enum class FrameRunOutcome : uint8_t {

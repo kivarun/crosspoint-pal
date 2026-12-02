@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "GfxRenderer.h"
+#include "util/SlideshowFailureRecord.h"
 #include "util/SlideshowPolicy.h"
 
 // Shared slideshow rendering seam (Image Viewer slideshow and global sleep
@@ -86,8 +87,11 @@ bool drawSleepBitmap(GfxRenderer& renderer, const Bitmap& bitmap, const bool has
 // hints, no loading popup, no error text, no BW framebuffer rebuild. The
 // PNG/JPEG converters have no tone hook, so the LUT applies to BMP sources
 // only. False when the file cannot be opened, parsed or drawn — the caller
-// owns the fallback (fail closed: no timer, repaint, or exit).
-bool renderImageFile(GfxRenderer& renderer, const std::string& path, const ToneLut& tone);
+// owns the fallback (fail closed: no timer, repaint, or exit). stageOut
+// (optional) reports WHERE the render failed (open/parse/decode/draw) for
+// the slideshow failure diagnostics; Unknown when it could not be determined.
+bool renderImageFile(GfxRenderer& renderer, const std::string& path, const ToneLut& tone,
+                     slideshow::FailStage* stageOut = nullptr);
 
 // Deterministic sorted list of the image files (BMP/PNG/JPEG) directly
 // inside dirPath (slideshow frame semantics: hidden files skipped, natural

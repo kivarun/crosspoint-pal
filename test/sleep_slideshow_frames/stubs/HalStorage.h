@@ -64,7 +64,16 @@ class HalStorage {
   bool openFileForWrite(const char* /*module*/, const std::string& path, HalFile& file);
   bool remove(const char* path);
   HalFile open(const char* path, int oflag = O_RDONLY);
+  // Host stub of the device's overwrite-write helper. When sandboxRoot is
+  // set, the device-only /.crosspoint/ diagnostics paths are redirected into
+  // it (they are SD-rooted on the device and unwritable on the host); other
+  // absolute paths pass through unchanged. When failWrites is set, every
+  // write fails (SD-failure injection).
+  bool writeFile(const char* path, const char* content);
   static HalStorage& getInstance() { return instance; }
+
+  static std::filesystem::path sandboxRoot;
+  static bool failWrites;
 
  private:
   static HalStorage instance;

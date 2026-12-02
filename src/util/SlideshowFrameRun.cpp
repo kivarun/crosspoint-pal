@@ -8,6 +8,7 @@
 #include "GfxRenderer.h"
 #include "ToneLut.h"
 #include "util/ImageOnlyRenderer.h"
+#include "util/SlideshowFailureLog.h"
 #include "util/SlideshowState.h"
 
 namespace slideshow {
@@ -29,8 +30,13 @@ FrameRunOutcome runRetainedFrames(GfxRenderer& renderer, const ToneLut& tone, co
     RandomCycleState cycleOut;
     const std::string next = imageonly::nextImageAfter(current, order, cycle, esp_random(), cycleOut);
     bool frameOk = false;
+    FailStage stage = FailStage::Unknown;
     if (!next.empty()) {
-      frameOk = imageonly::renderImageFile(renderer, next, tone) && arm(next, Mode::Sleep);
+      frameOk = imageonly::renderImageFile(renderer, next, tone, &stage);
+      if (frameOk) {
+        stage = FailStage::Arm;
+        frameOk = arm(next, Mode::Sleep);
+      }
     }
     // The canonical continuation contract at full battery; the battery gate
     // is the caller's, so the policy's own verdict decides here.
@@ -47,6 +53,9 @@ FrameRunOutcome runRetainedFrames(GfxRenderer& renderer, const ToneLut& tone, co
     // The seam logs the concrete failure stage (IMG tag); this line carries
     // the verdict with the full path into the RTC ring for post-wake analysis.
     LOG_ERR("SLD", "Slideshow frame failed: %s", next.c_str());
+    // The failure diagnostics record the candidate for the caller's terminal
+    // report (bounded to MAX_FRAME_ATTEMPTS by the collector).
+    failure::noteFailedCandidate(next, stage);
     current = next;
     cycle = cycleOut;
     ++failedAttempts;

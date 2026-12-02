@@ -34,6 +34,7 @@
 #include "images/MoonIcon.h"
 #include "util/ImageOnlyRenderer.h"
 #include "util/SlideshowCapability.h"
+#include "util/SlideshowFailureLog.h"
 #include "util/SlideshowFrameRun.h"
 #include "util/SlideshowState.h"
 
@@ -677,6 +678,20 @@ void releaseSdFontCachesForDecode(const GfxRenderer& renderer) {
   }
 }
 
+// The one durable record of a terminal slideshow exit (Slideshow Screen =
+// Slideshow only): RTC first, then a single SD report attempt.
+void commitSlideshowFailure(const slideshow::FailReason reason, const std::string& lastShown, const int batteryPercent,
+                            const bool usbPowered) {
+  slideshow::failure::commitTerminal(
+      reason, lastShown, slideshow::orderIndexClamped(SETTINGS.slideshowOrder), SETTINGS.slideshowInterval,
+      static_cast<int8_t>(std::min(batteryPercent, static_cast<int>(std::numeric_limits<int8_t>::max()))), usbPowered);
+}
+
+void commitSlideshowFailure(const slideshow::FailReason reason, const std::string& lastShown) {
+  commitSlideshowFailure(reason, lastShown, static_cast<int>(powerManager.getBatteryPercentage()),
+                         gpio.isUsbConnected());
+}
+
 }  // namespace
 
 void SleepActivity::onEnter() {
@@ -1159,20 +1174,30 @@ void SleepActivity::renderSlideshowSleepScreen() const {
   // scan the viewer slideshow uses), NOT the /sleep.bmp single-image contract.
   // The persisted ORDER policy picks the initial frame: first (Forward), last
   // (Reverse) or random (Random).
+  slideshow::failure::beginRun();
   const std::string first = imageonly::firstSleepSlideshowPath(slideshow::orderClamped(SETTINGS.slideshowOrder));
   if (first.empty()) {
     // No usable slideshow source: ordinary default sleep screen and NO timer —
     // an empty/broken source must never wake-loop.
     LOG_DBG("SLP", "No slideshow source; ordinary sleep");
+    commitSlideshowFailure(slideshow::FailReason::NoSource, "");
     slideshow::clearRetainedState();
     return renderDefaultSleepScreen();
   }
 
   sleepTone = toneLutFromProfile(SETTINGS.sleepRenderProfile);
   buildToneLut(sleepTone);
-  if (!imageonly::renderImageFile(renderer, first, sleepTone) || !slideshow::arm(first, slideshow::Mode::Sleep)) {
+  slideshow::FailStage stage = slideshow::FailStage::Unknown;
+  bool frameOk = imageonly::renderImageFile(renderer, first, sleepTone, &stage);
+  if (frameOk) {
+    stage = slideshow::FailStage::Arm;
+    frameOk = slideshow::arm(first, slideshow::Mode::Sleep);
+  }
+  if (!frameOk) {
     // Undecodable frame or rejected arm: fail closed, no timer.
     LOG_ERR("SLP", "Slideshow frame failed; ordinary sleep: %s", first.c_str());
+    slideshow::failure::noteFailedCandidate(first, stage);
+    commitSlideshowFailure(slideshow::FailReason::FirstFrameFailed, "");
     slideshow::clearRetainedState();
     return renderDefaultSleepScreen();
   }
@@ -1189,7 +1214,19 @@ void SleepActivity::continueSlideshow() {
   // the APP_STATE/settings stores — per-frame sleeps perform no SD writes.
 
   // Battery cutoff first: the slideshow must not wake-loop a low battery.
-  if (!slideshow::allowedByBattery(powerManager.getBatteryPercentage(), gpio.isUsbConnected())) {
+  const int batteryPercent = static_cast<int>(powerManager.getBatteryPercentage());
+  const bool usbPowered = gpio.isUsbConnected();
+  const bool batteryAllowed = slideshow::allowedByBattery(batteryPercent, usbPowered);
+  // Fresh diagnostic pass: this wake must never report the previous run's
+  // failed candidates.
+  slideshow::failure::beginRun();
+  // The frame currently on the panel is the last one that was successfully
+  // shown; capture it before the walk (a failing run can leave the retained
+  // state with this very path).
+  const std::string lastShown = slideshow::getRetainedPath();
+
+  if (!batteryAllowed) {
+    commitSlideshowFailure(slideshow::FailReason::BatteryCutoff, lastShown, batteryPercent, usbPowered);
     return endSlideshowToStaticSleep("battery cutoff");
   }
 
@@ -1205,8 +1242,10 @@ void SleepActivity::continueSlideshow() {
       slideshow::requestSleep(slideshow::SleepRequest::Continue);
       return;
     case slideshow::FrameRunOutcome::NoNext:
+      commitSlideshowFailure(slideshow::FailReason::NoNextImage, lastShown, batteryPercent, usbPowered);
       return endSlideshowToStaticSleep("no next image");
     case slideshow::FrameRunOutcome::Exhausted:
+      commitSlideshowFailure(slideshow::FailReason::FrameFailed, lastShown, batteryPercent, usbPowered);
       return endSlideshowToStaticSleep("frame failed");
   }
 }

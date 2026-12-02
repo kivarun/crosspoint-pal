@@ -33,6 +33,8 @@ set(JPEGDEC_SOURCES "${JPEGDEC_SOURCE_DIR}/src/JPEGDEC.cpp")
 add_executable(SleepSlideshowFramesTest
   SleepSlideshowFramesTest.cpp
   ${REPO_ROOT}/src/util/ImageOnlyRenderer.cpp
+  ${REPO_ROOT}/src/util/SlideshowFailureRecord.cpp
+  ${REPO_ROOT}/src/util/SlideshowFailureLog.cpp
   ${REPO_ROOT}/src/util/SlideshowState.cpp
   ${REPO_ROOT}/src/util/SlideshowFrameRun.cpp
   ${REPO_ROOT}/lib/FsHelpers/FsHelpers.cpp

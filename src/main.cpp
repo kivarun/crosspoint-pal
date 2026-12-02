@@ -62,6 +62,7 @@
 #include "util/ScreenshotUtil.h"
 #include "util/SlideSwitch.h"
 #include "util/SlideshowCapability.h"
+#include "util/SlideshowFailureLog.h"
 #include "util/SlideshowState.h"
 #include "util/Timezones.h"
 
@@ -1265,6 +1266,15 @@ void loop() {
       }
       pmonlydiag::ackUnknownCommand(cmd.c_str());
 #endif
+      if (cmd == "SLIDESHOWLOG") {
+        // Durable sleep-slideshow failure diagnostic: the RTC record of the
+        // last terminal exit (survives every ordinary wake, never cleared by
+        // clearPanic()) and the presence of the SD report file.
+        const std::string report = slideshow::failure::readTerminalReport();
+        logSerial.printf("SLIDESHOWLOG %s\n", report.empty() ? "no terminal event recorded" : report.c_str());
+        logSerial.printf("SLIDESHOWLOG sd-log=%s\n",
+                         Storage.exists(slideshow::SLIDESHOW_FAILURE_LOG_PATH) ? "present" : "absent");
+      }
       if (cmd == "SCREENSHOT") {
         const uint32_t bufferSize = display.getBufferSize();
         logSerial.printf("SCREENSHOT_START:%d\n", bufferSize);

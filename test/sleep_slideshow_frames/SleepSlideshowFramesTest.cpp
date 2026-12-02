@@ -8,10 +8,12 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "GfxRenderer.h"
 #include "util/ImageOnlyRenderer.h"
+#include "util/SlideshowFailureLog.h"
 #include "util/SlideshowFrameRun.h"
 #include "util/SlideshowPolicy.h"
 #include "util/SlideshowState.h"
@@ -32,6 +34,8 @@
 HalStorage HalStorage::instance;
 HalDisplay display;
 GfxRenderer gRenderer;
+std::filesystem::path HalStorage::sandboxRoot;
+bool HalStorage::failWrites = false;
 
 bool HalStorage::openFileForRead(const char* /*module*/, const std::string& path, HalFile& file) {
   return file.open(path);
@@ -45,6 +49,21 @@ bool HalStorage::openFileForWrite(const char* /*module*/, const std::string& pat
 bool HalStorage::remove(const char* path) { return std::filesystem::remove(path); }
 
 HalFile HalStorage::open(const char* path, const int /*oflag*/) { return HalFile(path); }
+
+bool HalStorage::writeFile(const char* path, const char* content) {
+  if (failWrites) return false;
+  std::filesystem::path target(path);
+  const std::string_view view(path);
+  if (!sandboxRoot.empty() && view.starts_with("/.crosspoint/")) {
+    target = sandboxRoot / view.substr(1);  // strip the leading '/'
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(target.parent_path(), ec);
+  std::ofstream out(target, std::ios::binary | std::ios::trunc);
+  if (!out) return false;
+  out.write(content, static_cast<std::streamsize>(strlen(content)));
+  return out.good();
+}
 
 HalFile::HalFile(const std::filesystem::path& path) {
   std::error_code ec;
@@ -241,6 +260,9 @@ struct ContinuationResult {
 ContinuationResult runContinuation(const std::string& retainedPath, const slideshow::Order order,
                                    const slideshow::RandomCycleState& /*retainedCycle*/) {
   ContinuationResult result;
+  // SleepActivity::continueSlideshow() starts every continuation wake with a
+  // fresh diagnostics pass; the mirror keeps that step.
+  slideshow::failure::beginRun();
   slideshow::arm(retainedPath, slideshow::Mode::Sleep);
   const ToneLut tone;
   const auto outcome = slideshow::runRetainedFrames(gRenderer, tone, order, &result.failedAttempts);
@@ -544,6 +566,278 @@ TEST_F(SlideshowFrames, ArmRejectionLeavesNoRetainedState) {
   EXPECT_TRUE(slideshow::hasValidRetainedState());
   EXPECT_FALSE(slideshow::arm(std::string(sizeof(slideshow::SlideshowState::path), 'x'), slideshow::Mode::Sleep));
   EXPECT_FALSE(slideshow::hasValidRetainedState());
+}
+
+// ---------------------------------------------------------------------------
+// Terminal slideshow failure diagnostics (SlideshowFailureRecord/.cpp pure
+// core plus the SlideshowFailureLog device writers over the stub HAL: RTC is
+// ordinary BSS here and storage is FILE-backed).
+
+const std::string& sandboxReportPath() {
+  static const std::string relative = ".crosspoint/slideshow_failure.log";
+  return relative;
+}
+
+std::filesystem::path sandboxReportFile(const std::filesystem::path& root) { return root / sandboxReportPath(); }
+
+std::string readSandboxReport(const std::filesystem::path& root) {
+  std::ifstream in(sandboxReportFile(root), std::ios::binary);
+  std::ostringstream buffer;
+  buffer << in.rdbuf();
+  return buffer.str();
+}
+
+// The SleepActivity commit site's fixed context (order/interval/battery/usb
+// parameters arrive at slideshow::failure::commitTerminal verbatim).
+void commitTerminal(const slideshow::FailReason reason, const std::string& lastShown, const int battery = 34,
+                    const bool usb = false) {
+  slideshow::failure::commitTerminal(reason, lastShown, /*orderIndex=*/2, /*intervalIndex=*/1,
+                                     static_cast<int8_t>(battery), usb);
+}
+
+class SlideshowFailureDiag : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    gRenderer.resetTestState();
+    HalStorage::failWrites = false;
+    slideshow::failure::clearTerminalRecord();
+    dir_ = std::filesystem::temp_directory_path() /
+           ("slideshow-faildiag-" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+    std::filesystem::create_directories(dir_);
+    HalStorage::sandboxRoot = dir_;
+  }
+  void TearDown() override {
+    HalStorage::sandboxRoot.clear();
+    HalStorage::failWrites = false;
+    std::filesystem::remove_all(dir_);
+    slideshow::clearRetainedState();
+    slideshow::failure::beginRun();
+    slideshow::failure::clearTerminalRecord();
+  }
+
+  std::string pathOf(const char* name) const { return (dir_ / name).string(); }
+
+  std::filesystem::path dir_;
+};
+
+TEST_F(SlideshowFailureDiag, ThreeFailedFramesProduceFullTerminalReport) {
+  writeFile(dir_ / "1_good.bmp", makeBmp(64, 64));
+  for (const auto& name : {"2_broken1.bmp", "3_broken2.bmp", "4_broken3.bmp"}) {
+    writeFile(dir_ / name, {'B', 'M', 0, 0, 0, 11});
+  }
+
+  const auto result = runContinuation(pathOf("1_good.bmp"), slideshow::Order::Forward, {});
+  EXPECT_FALSE(result.continued);
+  EXPECT_EQ(result.failedAttempts, slideshow::MAX_FRAME_ATTEMPTS);
+
+  commitTerminal(slideshow::FailReason::FrameFailed, pathOf("1_good.bmp"));
+
+  const std::string report = readSandboxReport(dir_);
+  EXPECT_NE(report.find("reason: frame failed"), std::string::npos);
+  EXPECT_NE(report.find("stage: parse"), std::string::npos);
+  EXPECT_NE(report.find("last shown: " + pathOf("1_good.bmp")), std::string::npos);
+  EXPECT_NE(report.find("2_broken1.bmp"), std::string::npos);
+  EXPECT_NE(report.find("3_broken2.bmp"), std::string::npos);
+  EXPECT_NE(report.find("4_broken3.bmp"), std::string::npos);
+  EXPECT_NE(report.find("order: random"), std::string::npos);
+  EXPECT_NE(report.find("interval: 5 min"), std::string::npos);
+  EXPECT_NE(report.find("battery: 34%"), std::string::npos);
+  EXPECT_NE(report.find("usb: no"), std::string::npos);
+  // No guessed reason and no invented stage: report exactly what went wrong.
+  EXPECT_EQ(report.find("reason: unknown"), std::string::npos);
+  EXPECT_EQ(report.find("stage: unknown"), std::string::npos);
+
+  // The same verdict reached the RTC record (the SD-independent copy).
+  ASSERT_TRUE(slideshow::failure::hasTerminalRecord());
+  const std::string rtcDump = slideshow::failure::readTerminalReport();
+  EXPECT_NE(rtcDump.find("reason: frame failed"), std::string::npos);
+  EXPECT_NE(rtcDump.find("stage: parse"), std::string::npos);
+  EXPECT_NE(rtcDump.find("1_good.bmp"), std::string::npos);
+}
+
+TEST_F(SlideshowFailureDiag, SuccessfulContinuationWritesNoTerminalReport) {
+  writeFile(dir_ / "a_good1.bmp", makeBmp(64, 64));
+  writeFile(dir_ / "b_broken.bmp", {'B', 'M', 0, 0, 0, 11});
+  writeFile(dir_ / "c_good2.bmp", makeBmp(64, 64));
+
+  const auto result = runContinuation(pathOf("a_good1.bmp"), slideshow::Order::Forward, {});
+  EXPECT_TRUE(result.continued);
+
+  // The continuation managed the bad frame internally; no terminal commit may
+  // have happened (no SD report, no RTC record).
+  EXPECT_FALSE(std::filesystem::exists(sandboxReportFile(dir_)));
+  EXPECT_FALSE(slideshow::failure::hasTerminalRecord());
+}
+
+TEST_F(SlideshowFailureDiag, MissingImageDirectoryReportsNoNext) {
+  const auto result = runContinuation(pathOf("missing_dir/frame.bmp"), slideshow::Order::Forward, {});
+  EXPECT_FALSE(result.continued);
+  EXPECT_EQ(result.failReason, "no next image");
+
+  commitTerminal(slideshow::FailReason::NoNextImage, pathOf("missing_dir/frame.bmp"));
+
+  const std::string report = readSandboxReport(dir_);
+  EXPECT_NE(report.find("reason: no next image"), std::string::npos);
+  EXPECT_NE(report.find("failed frames:\n  none"), std::string::npos);
+}
+
+TEST_F(SlideshowFailureDiag, FirstFrameFailureCarriesStageAndNoLastShown) {
+  const std::string broken = pathOf("broken.bmp");
+  writeFile(dir_ / "broken.bmp", {'B', 'M', 0, 0, 0, 11});
+
+  // Mirror of SleepActivity::renderSlideshowSleepScreen()'s start failure.
+  slideshow::failure::beginRun();
+  slideshow::FailStage stage = slideshow::FailStage::Unknown;
+  ASSERT_FALSE(imageonly::renderImageFile(gRenderer, broken, ToneLut{}, &stage));
+  ASSERT_EQ(stage, slideshow::FailStage::Parse);
+  slideshow::failure::noteFailedCandidate(broken, stage);
+  commitTerminal(slideshow::FailReason::FirstFrameFailed, "");
+
+  const std::string report = readSandboxReport(dir_);
+  EXPECT_NE(report.find("reason: first frame failed"), std::string::npos);
+  EXPECT_NE(report.find("stage: parse"), std::string::npos);
+  EXPECT_NE(report.find("last shown: none"), std::string::npos);
+  EXPECT_NE(report.find("broken.bmp (parse) (tail)"), std::string::npos);
+}
+
+// RTC round-trip of EVERY candidate slot's stage, including the third slot
+// whose stage bits sit past the first byte of the packed field.
+TEST_F(SlideshowFailureDiag, RtcRoundTripCarriesEveryCandidateStage) {
+  slideshow::SlideshowAttempt attempt;
+  attempt.reason = slideshow::FailReason::FrameFailed;
+  attempt.stage = slideshow::FailStage::Arm;
+  attempt.failed[0] = "/sleep/a.bmp";
+  attempt.failedStage[0] = slideshow::FailStage::Open;
+  attempt.failed[1] = "/sleep/b.png";
+  attempt.failedStage[1] = slideshow::FailStage::Decode;
+  attempt.failed[2] = std::string("/sleep/") + std::string(sizeof(slideshow::SlideshowState::path), 'x');
+  attempt.failedStage[2] = slideshow::FailStage::Arm;
+  attempt.failedCount = 3;
+
+  slideshow::SlideshowFailureRtc record{};
+  slideshow::encodeFailureRtc(attempt, "1.0.0", record);
+  slideshow::SlideshowAttempt decoded;
+  ASSERT_TRUE(slideshow::decodeFailureRtc(record, decoded));
+  EXPECT_EQ(decoded.failedStage[0], slideshow::FailStage::Open);
+  EXPECT_EQ(decoded.failedStage[1], slideshow::FailStage::Decode);
+  EXPECT_EQ(decoded.failedStage[2], slideshow::FailStage::Arm);
+  EXPECT_EQ(decoded.failedCount, 3u);
+  EXPECT_EQ(decoded.stage, slideshow::FailStage::Arm);
+}
+
+TEST_F(SlideshowFailureDiag, BatteryCutoffReportCarriesPowerContext) {
+  commitTerminal(slideshow::FailReason::BatteryCutoff, pathOf("cover.bmp"), /*battery=*/3, /*usb=*/false);
+
+  const std::string report = readSandboxReport(dir_);
+  EXPECT_NE(report.find("reason: battery cutoff"), std::string::npos);
+  EXPECT_NE(report.find("battery: 3%"), std::string::npos);
+  EXPECT_NE(report.find("usb: no"), std::string::npos);
+
+  commitTerminal(slideshow::FailReason::BatteryCutoff, pathOf("cover.bmp"), /*battery=*/12, /*usb=*/true);
+  EXPECT_NE(readSandboxReport(dir_).find("usb: yes"), std::string::npos);
+}
+
+TEST_F(SlideshowFailureDiag, SdWriteFailureKeepsRtcRecordOnly) {
+  HalStorage::failWrites = true;  // SD reports are impossible
+  commitTerminal(slideshow::FailReason::FrameFailed, pathOf("frame.bmp"));
+
+  EXPECT_FALSE(std::filesystem::exists(sandboxReportFile(dir_)));
+  ASSERT_TRUE(slideshow::failure::hasTerminalRecord());
+  const std::string rtcDump = slideshow::failure::readTerminalReport();
+  EXPECT_NE(rtcDump.find("reason: frame failed"), std::string::npos);
+  EXPECT_NE(rtcDump.find("frame.bmp"), std::string::npos);
+}
+
+// The RTC record must survive every ordinary wake (no boot path clears it)
+// and a new run must not resurrect the old run's failed candidates.
+TEST_F(SlideshowFailureDiag, TerminalRecordSurvivesOrdinaryWakeAndNewRun) {
+  writeFile(dir_ / "a_good.bmp", makeBmp(64, 64));
+  for (const auto& name : {"b_broken1.bmp", "c_broken2.bmp", "d_broken3.bmp"}) {
+    writeFile(dir_ / name, {'B', 'M', 0, 0, 0, 11});
+  }
+
+  const auto result = runContinuation(pathOf("a_good.bmp"), slideshow::Order::Forward, {});
+  ASSERT_FALSE(result.continued);
+  commitTerminal(slideshow::FailReason::FrameFailed, pathOf("a_good.bmp"));
+  ASSERT_TRUE(slideshow::failure::hasTerminalRecord());
+
+  // An ordinary wake (HalSystem::begin() clears the panic log, NOT this
+  // record) plus fresh run setup: the record persists.
+  slideshow::failure::beginRun();
+  ASSERT_TRUE(slideshow::failure::hasTerminalRecord());
+  const std::string oldReport = slideshow::failure::readTerminalReport();
+  EXPECT_NE(oldReport.find("battery: 34%"), std::string::npos);
+
+  // A successful continuation does not touch the last terminal event.
+  std::filesystem::rename(dir_ / "b_broken1.bmp", dir_ / "b_nowgood.bmp");
+  writeFile(dir_ / "b_nowgood.bmp", makeBmp(64, 64));
+  const auto continued = runContinuation(pathOf("d_broken3.bmp"), slideshow::Order::Forward, {});
+  ASSERT_TRUE(continued.continued);
+  EXPECT_TRUE(slideshow::failure::hasTerminalRecord());
+  EXPECT_EQ(slideshow::failure::readTerminalReport(), oldReport);
+
+  // The NEXT terminal event records only the new run's failure: the old
+  // candidates are gone.
+  commitTerminal(slideshow::FailReason::NoNextImage, "");
+  const std::string newReport = readSandboxReport(dir_);
+  EXPECT_NE(newReport.find("reason: no next image"), std::string::npos);
+  EXPECT_NE(newReport.find("failed frames:\n  none"), std::string::npos);
+  EXPECT_EQ(newReport.find("b_broken1.bmp"), std::string::npos);
+}
+
+// Cold-boot RTC_NOINIT garbage: every byte pattern that fails the magic (and
+// the NUL checks) yields no record and no report.
+TEST_F(SlideshowFailureDiag, ColdBootGarbageFailsValidation) {
+  slideshow::SlideshowFailureRtc garbage;
+  memset(&garbage, 0x55, sizeof(garbage));
+  EXPECT_FALSE(slideshow::failureRtcValid(garbage));
+  slideshow::SlideshowAttempt attempt;
+  EXPECT_FALSE(slideshow::decodeFailureRtc(garbage, attempt));
+
+  // A cleared record (clearTerminalRecord) behaves the same.
+  EXPECT_FALSE(slideshow::failure::hasTerminalRecord());
+  EXPECT_TRUE(slideshow::failure::readTerminalReport().empty());
+}
+
+// The RTC record keeps only path tails: a too-long path is cut from the LEFT
+// (the file name survives) and still decodes.
+TEST_F(SlideshowFailureDiag, LongPathsAreTruncatedToTheirTails) {
+  slideshow::SlideshowAttempt attempt;
+  attempt.reason = slideshow::FailReason::FrameFailed;
+  attempt.stage = slideshow::FailStage::Decode;
+  attempt.lastShown = "/sleep/" + std::string(80, 'x') + "/keep_me_last_shown.bmp";
+  attempt.failed[0] = "/.sleep/" + std::string(80, 'y') + "/keep_me_failed.png";
+  attempt.failedStage[0] = slideshow::FailStage::Decode;
+  attempt.failedCount = 1;
+
+  slideshow::SlideshowFailureRtc record{};
+  slideshow::encodeFailureRtc(attempt, "9.9.9-test", record);
+  EXPECT_TRUE(slideshow::failureRtcValid(record));
+
+  slideshow::SlideshowAttempt decoded;
+  ASSERT_TRUE(slideshow::decodeFailureRtc(record, decoded));
+  constexpr size_t tailLen = slideshow::FAILURE_RTC_PATH_TAIL - 1;
+  EXPECT_EQ(strlen(record.lastShown), tailLen);
+  // The tail keeps the file name and drops the long directory part.
+  EXPECT_EQ(decoded.lastShown, attempt.lastShown.substr(attempt.lastShown.size() - tailLen));
+  EXPECT_EQ(decoded.failed[0], attempt.failed[0].substr(attempt.failed[0].size() - tailLen));
+  ASSERT_TRUE(decoded.lastShown.ends_with("keep_me_last_shown.bmp"));
+  ASSERT_TRUE(decoded.failed[0].ends_with("keep_me_failed.png"));
+  EXPECT_EQ(decoded.failedCount, 1u);
+  EXPECT_EQ(decoded.failedStage[0], slideshow::FailStage::Decode);
+  EXPECT_STREQ(record.version, "9.9.9-test");
+}
+
+// An undeterminable cause stays "unknown" everywhere — never a guess.
+TEST_F(SlideshowFailureDiag, UnknownReasonIsFormattedExplicitly) {
+  slideshow::SlideshowAttempt attempt;
+  attempt.reason = slideshow::FailReason::Unknown;
+  attempt.stage = slideshow::FailStage::Unknown;
+  std::string report;
+  slideshow::formatFailureReport(attempt, "0.0.0", false, report);
+  EXPECT_NE(report.find("reason: unknown"), std::string::npos);
+  EXPECT_NE(report.find("stage: unknown"), std::string::npos);
+  EXPECT_NE(report.find("battery: unknown"), std::string::npos);
 }
 
 }  // namespace
